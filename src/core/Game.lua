@@ -627,6 +627,14 @@ function Game:applyOptions(opts)
   -- just restored back off (the two are mutually exclusive)
   require("src.render.Pipelines").applyOptions(opts)
   require("src.render.Zoom").applyOptions(opts)
+  local DualScreen = require("src.render.DualScreen")
+  DualScreen.applyOptions(opts)
+  if DualScreen.active() then
+    -- tilt reshapes the one world pass and cannot survive the split; a
+    -- drawWorld pipeline produces the whole top-screen image, so it stays on
+    require("src.render.Tilt").setLevel(0)
+  end
+  require("src.render.SecondScreen").setEnabled(DualScreen.active())
   require("src.render.TileRenderer").applyOptions(opts)
   -- returns true when a persisted GBC FX level was cleared on mobile
   local gbcCleared = require("src.render.GBCFX").applyOptions(opts)

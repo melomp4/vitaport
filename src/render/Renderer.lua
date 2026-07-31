@@ -11,6 +11,8 @@ local Tilt = require("src.render.Tilt")
 local PaletteFX = require("src.render.PaletteFX")
 local Pipelines = require("src.render.Pipelines")
 local PixelCanvas = require("src.render.PixelCanvas")
+local DualScreen = require("src.render.DualScreen")
+local SecondScreen = require("src.render.SecondScreen")
 local Runtime = require("src.mods.Runtime")
 
 local Renderer = {}
@@ -178,6 +180,10 @@ end
 -- corners; flat mode returns exactly today's size (growth factor is 1 when
 -- tilt is inactive).
 function Renderer:worldViewSize()
+  -- Dual-screen shows a clean 160x144 world in the top screen; survey zoom's
+  -- window-filling view is off in this mode (they both reshape the one world
+  -- pass), so the world canvas is exactly one Game Boy screen.
+  if DualScreen.active() then return self.WIDTH, self.HEIGHT end
   local _, _, pw, ph = displayMetrics()
   local sp = Zoom.scale(self:fitScale())
   local vw, vh = math.ceil(pw / sp), math.ceil(ph / sp)
@@ -194,6 +200,7 @@ end
 
 -- transparent: the world pass shows through (UI pass draws overlays only)
 function Renderer:beginFrame(transparent)
+  self.worldFlashAlpha = nil
   self.worldActive = false
   self.uprightActive = false
   self.worldOverride = nil
@@ -268,7 +275,13 @@ function Renderer:beginWorldPass()
     -- free the old canvas before replacing it: a zoom/tilt tween changes
     -- the view size every frame, so without this the superseded canvases
     -- pile up in VRAM until a GC finalizer happens to run
-    if self.worldCanvas and self.worldCanvas.release then self.worldCanvas:release() end
+    if self.worldCanvas and self.worldCanvas.release then
+      if self.lastWorldCanvas == self.worldCanvas then
+        self.lastWorldCanvas = nil
+        self.lastWorldZones = nil
+      end
+      self.worldCanvas:release()
+    end
     self.worldCanvas = PixelCanvas.new(vw, vh, "nearest")
   end
   self.worldActive = true
@@ -488,6 +501,7 @@ function Renderer:endFrame(zones, worldZones)
   -- Sp = integer framebuffer pixels per GB pixel;
   -- Sx/Sy = LOVE-unit draw scales (may differ when dpiX ≠ dpiY).
   local Sp = self:fitScale()
+  local composeScale = Sp
   local Sx, Sy = Sp / dpiX, Sp / dpiY
   local uiw, uih = self:uiSize()
   local vpw, vph = uiw * Sx, uih * Sy
@@ -536,7 +550,7 @@ function Renderer:endFrame(zones, worldZones)
   -- is the pack's off-white (255,239,255), which a hardcoded 1,1,1 framed in
   -- a visibly brighter border.
   local clearR, clearG, clearB = 0, 0, 0
-  if not self.worldActive then
+  if not self.worldActive and not DualScreen.active() then
     local ok, Game = pcall(require, "src.core.Game")
     local stack = ok and Game and Game.stack
     local base = stack and stack.visibleBase and stack:visibleBase()
@@ -551,7 +565,7 @@ function Renderer:endFrame(zones, worldZones)
   -- render.letterbox: SGB borders / custom void art in the bars around the
   -- 160x144 (or world) blit.  Drawn after the clear and before the game
   -- canvas so the playfield sits on top of the border.
-  if Runtime.wantsHook("render.letterbox") then
+  if Runtime.wantsHook("render.letterbox") and not DualScreen.active() then
     Runtime.call("render.letterbox", function() end, {
       ww = ww, wh = wh, pw = pw, ph = ph,
       ox = ox, oy = oy, vpw = vpw, vph = vph,
@@ -594,6 +608,155 @@ function Renderer:endFrame(zones, worldZones)
     love.graphics.setShader()
   end
 
+  if DualScreen.active() then
+    local wc = self.worldActive and self.worldCanvas or self.lastWorldCanvas
+    local wz = self.worldActive and worldZones or self.lastWorldZones
+    local wox, woy, wvpw, wvph, wsx, wsy
+    local physical = SecondScreen.available()
+    -- A dual-screen battle hands over a 160x288 surface: two stacked Game
+    -- Boy screens, the field on top and the message/menu below
+    -- (src/battle/DualBattle.lua). Every other state is one 160x144 screen
+    -- with the world pass above it.
+    local dsBattle = self.canvas:getHeight() >= self.HEIGHT * 2
+    -- Whether a battle sits anywhere in the stack. An opaque menu opened over
+    -- it (BAG, PARTY) collapses the surface to 160x144, but the fight must
+    -- stay on the top screen while that menu owns the bottom.
+    local battleInStack = false
+    do
+      local ok, G = pcall(require, "src.core.Game")
+      local st = ok and G and G.stack and G.stack.states
+      if st then
+        for i = #st, 1, -1 do
+          if st[i].isBattleScreen then battleInStack = true break end
+        end
+      end
+    end
+    -- Draw one Game Boy screen's worth of the (already colorized) UI canvas
+    -- -- source rows [qy, qy+HEIGHT) -- filling a screen region.
+    local function screenBlit(qy, r)
+      love.graphics.setColor(1, 1, 1, 1)
+      love.graphics.setScissor(r.ox, r.oy, r.w, r.h)
+      love.graphics.draw(self.canvas,
+        love.graphics.newQuad(0, qy, self.canvas:getWidth(), self.HEIGHT,
+                              self.canvas:getDimensions()),
+        r.ox, r.oy, 0, r.sx, r.sy)
+      love.graphics.setScissor()
+    end
+    -- Stash the battle field (the top screen) so an overlay that collapses
+    -- the 288 surface can keep the fight up top while it takes the bottom.
+    local function stashField()
+      if not self.dsField or self.dsField:getWidth() ~= self.WIDTH
+         or self.dsField:getHeight() ~= self.HEIGHT then
+        if self.dsField and self.dsField.release then self.dsField:release() end
+        self.dsField = PixelCanvas.new(self.WIDTH, self.HEIGHT, "nearest")
+      end
+      local prevC = love.graphics.getCanvas()
+      love.graphics.setCanvas(self.dsField)
+      love.graphics.clear(0, 0, 0, 0)
+      love.graphics.setColor(1, 1, 1, 1)
+      love.graphics.draw(self.canvas, love.graphics.newQuad(0, 0, self.WIDTH,
+        self.HEIGHT, self.canvas:getDimensions()), 0, 0)
+      love.graphics.setCanvas(prevC)
+    end
+    -- Blit the frozen field into a top-screen region; false when none stashed.
+    local function fieldBlit(r)
+      if not self.dsField then return false end
+      love.graphics.setColor(1, 1, 1, 1)
+      love.graphics.setScissor(r.ox, r.oy, r.w, r.h)
+      love.graphics.draw(self.dsField, r.ox, r.oy, 0, r.sx, r.sy)
+      love.graphics.setScissor()
+      return true
+    end
+    if dsBattle and physical then
+      -- On a second-display device each physical screen is its own 160x144
+      -- panel, so the field fills the main panel as one Game Boy screen. The
+      -- 288 surface's own fit would shrink a portrait stack into a landscape
+      -- panel (tiny battle on the AYN Thor); size to a single screen instead.
+      local sp = math.max(1, math.floor(math.min(pw / self.WIDTH, ph / self.HEIGHT)))
+      local sx1, sy1 = sp / dpiX, sp / dpiY
+      local rw, rh = self.WIDTH * sx1, self.HEIGHT * sy1
+      local rox = math.floor((pw - self.WIDTH * sp) / 2) / dpiX
+      local roy = math.floor((ph - self.HEIGHT * sp) / 2) / dpiY
+      wox, woy, wvpw, wvph, wsx, wsy = rox, roy, rw, rh, sx1, sy1
+      screenBlit(0, { ox = rox, oy = roy, w = rw, h = rh, sx = sx1, sy = sy1 })
+      stashField()
+      local okid, id = pcall(function()
+        return self.canvas:newImageData(1, 1, 0, self.HEIGHT,
+                                        self.canvas:getWidth(), self.HEIGHT)
+      end)
+      if okid and id then self.pushImage = id end
+      self.pushSecondary = false
+    elseif dsBattle then
+      local scale, wr, ur = DualScreen.layout(pw, ph, dpiX, dpiY, self.WIDTH, self.HEIGHT)
+      composeScale = scale
+      wox, woy, wvpw, wvph, wsx, wsy = wr.ox, wr.oy, wr.w, wr.h, wr.sx, wr.sy
+      screenBlit(0, wr)              -- top screen: the field
+      screenBlit(self.HEIGHT, ur)    -- bottom screen: the message/menu
+      stashField()
+      self.pushSecondary = false
+    elseif physical then
+      wox, woy, wvpw, wvph, wsx, wsy = ox, oy, vpw, vph, Sx, Sy
+      local top = { ox = ox, oy = oy, w = vpw, h = vph, sx = Sx, sy = Sy }
+      if not (battleInStack and fieldBlit(top)) and wc then
+        blit(wc, wsx, wsy, wz, wsx, wsy, wox, woy, wox, woy, wvpw, wvph)
+      end
+      self.pushSecondary = true
+      if self.battleCascadeProg then
+        self:drawBattleCascade(self.battleCascadeProg, ww, wh, wox, woy, wvpw, wvph, wsx, wsy)
+      end
+    else
+      local scale, wr, ur = DualScreen.layout(pw, ph, dpiX, dpiY, self.WIDTH, self.HEIGHT)
+      composeScale = scale
+      wox, woy, wvpw, wvph, wsx, wsy = wr.ox, wr.oy, wr.w, wr.h, wr.sx, wr.sy
+      if not (battleInStack and fieldBlit(wr)) and wc then
+        blit(wc, wsx, wsy, wz, wsx, wsy, wr.ox, wr.oy, wr.ox, wr.oy, wr.w, wr.h)
+      end
+      blit(self.canvas, ur.sx, ur.sy, zones, ur.sx, ur.sy,
+           ur.ox, ur.oy, ur.ox, ur.oy, ur.w, ur.h)
+      self.pushSecondary = false
+    end
+    if self.worldActive then
+      self.lastWorldCanvas = self.worldCanvas
+      self.lastWorldZones = worldZones
+    end
+    -- Voxel/diorama on the top screen (free-roam only; a dual-screen battle
+    -- owns both screens itself). Held at the last frame while worldActive is
+    -- off, so the top screen keeps the diorama the fight was called from.
+    if self.worldActive then self.lastWorldOverride = self.worldOverride end
+    local wov = self.worldActive and self.worldOverride or self.lastWorldOverride
+    if wov and not dsBattle and not battleInStack then
+      -- a held override can be released underneath us (Voxel3D drops its
+      -- canvas on a resize / DS-region size change), so drawing it is fenced:
+      -- a dangling reference blanks the top screen for a frame, never crashes.
+      local ok = pcall(function()
+        local ovw, ovh = wov:getWidth(), wov:getHeight()
+        local sc = math.min(wvpw / ovw, wvph / ovh)
+        love.graphics.setScissor(wox, woy, wvpw, wvph)
+        love.graphics.setColor(0, 0, 0, 1)
+        love.graphics.rectangle("fill", wox, woy, wvpw, wvph)
+        love.graphics.setColor(1, 1, 1, 1)
+        love.graphics.draw(wov, wox + (wvpw - ovw * sc) / 2,
+                           woy + (wvph - ovh * sc) / 2, 0, sc, sc)
+        love.graphics.setScissor()
+      end)
+      if not ok then
+        love.graphics.setScissor()
+        self.lastWorldOverride = nil
+      end
+    end
+    local fade = self.worldFadeAlpha
+    if fade and fade > 0 then
+      love.graphics.setColor(0, 0, 0, fade)
+      love.graphics.rectangle("fill", wox, woy, wvpw, wvph)
+      love.graphics.setColor(1, 1, 1, 1)
+    end
+    local flash = self.worldFlashAlpha
+    if flash and flash > 0 then
+      love.graphics.setColor(1, 1, 1, flash)
+      love.graphics.rectangle("fill", wox, woy, wvpw, wvph)
+      love.graphics.setColor(1, 1, 1, 1)
+    end
+  else
   if self.worldOverride then
     -- A render pipeline already produced the whole world -- terrain,
     -- characters and its own FX overlay -- as one window-resolution image,
@@ -696,6 +859,7 @@ function Renderer:endFrame(zones, worldZones)
   end
   -- UI stays in the classic centered GB letterbox
   blit(self.canvas, Sx, Sy, zones, Sx, Sy, ox, oy, ox, oy, vpw, vph)
+  end
 
   if present then
     love.graphics.setCanvas()
@@ -705,15 +869,39 @@ function Renderer:endFrame(zones, worldZones)
     -- grid itself.  Each pass hands back a canvas; with none registered
     -- this returns `present` unchanged and the frame is byte-identical.
     local composed = Pipelines.present(present,
-      { width = ww, height = wh, scale = Sp, dpi = dpiY, dpiX = dpiX, dpiY = dpiY }) or present
+      { width = ww, height = wh, scale = composeScale, dpi = dpiY, dpiX = dpiX, dpiY = dpiY }) or present
     if GBCFX.active() then
       -- shader grid/shadow math is in framebuffer pixels
-      GBCFX.present(composed, Sp)
+      GBCFX.present(composed, composeScale)
     else
       -- the present canvas only existed for the post-process, so put the
       -- result on the screen at the same 1:1 unit mapping it was built at
       love.graphics.setColor(1, 1, 1, 1)
       love.graphics.draw(composed, 0, 0)
+    end
+  end
+  if self.pushImage then
+    local id = self.pushImage
+    self.pushImage = nil
+    SecondScreen.push(id, id:getWidth(), id:getHeight())
+    if id.release then pcall(function() id:release() end) end
+  elseif self.pushSecondary then
+    self.pushSecondary = false
+    local w, h = self.canvas:getWidth(), self.canvas:getHeight()
+    if not self.secondCanvas or self.secondCanvas:getWidth() ~= w
+       or self.secondCanvas:getHeight() ~= h then
+      if self.secondCanvas and self.secondCanvas.release then self.secondCanvas:release() end
+      self.secondCanvas = PixelCanvas.new(w, h, "nearest")
+    end
+    love.graphics.setCanvas(self.secondCanvas)
+    love.graphics.clear(0, 0, 0, 0)
+    love.graphics.setColor(1, 1, 1, 1)
+    blit(self.canvas, 1, 1, zones, 1, 1, 0, 0, 0, 0, w, h)
+    love.graphics.setCanvas()
+    local ok, id = pcall(function() return self.secondCanvas:newImageData() end)
+    if ok and id then
+      SecondScreen.push(id, w, h)
+      if id.release then pcall(function() id:release() end) end
     end
   end
   self.worldActive = false
